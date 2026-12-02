@@ -11,6 +11,7 @@
 #include "MLP.hpp"
 #include <iostream>
 #include <cmath>
+#include <algorithm>
 #include <unordered_set>
 
 
@@ -99,6 +100,7 @@ double evaluateMLPwithParams(const Eigen::VectorXd &params, const RunConfig &cfg
 
         Eigen::VectorXd x0 = Eigen::VectorXd::Zero(inp);
         mlp.initMLP(x0, cfg.seed);
+        mlp.setBigTanhT(std::max(X_train.cwiseAbs().maxCoeff(), 1e-8));
 
         if (cfg.trainer == "online") {
             mlp.onlineAdam(

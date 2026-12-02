@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <random>
 #include <stdexcept>
+#include <cmath>
 
 using namespace std;
 using namespace std::chrono;
@@ -41,6 +42,7 @@ MLP::MLP()
       calibCrit(),
       validCrit(),
       result(),
+      bigTanhT_(1.0),
       trainingOrder_(),
       reshuffleTrainingOrder_(false),
       trainingRng_(0)
@@ -74,6 +76,7 @@ MLP::MLP(const MLP& other)
       calibCrit(other.calibCrit),
       validCrit(other.validCrit),
       result(other.result),
+      bigTanhT_(other.bigTanhT_),
       trainingOrder_(other.trainingOrder_),
       reshuffleTrainingOrder_(other.reshuffleTrainingOrder_),
       trainingRng_(other.trainingRng_) {
@@ -100,6 +103,7 @@ MLP& MLP::operator=(const MLP& other){
         calibCrit = other.calibCrit;
         validCrit = other.validCrit;
         result = other.result;
+        bigTanhT_ = other.bigTanhT_;
         trainingOrder_ = other.trainingOrder_;
         reshuffleTrainingOrder_ = other.reshuffleTrainingOrder_;
         trainingRng_ = other.trainingRng_;
@@ -125,6 +129,7 @@ MLP::MLP(MLP&& other) noexcept
       calibCrit(std::move(other.calibCrit)),
       validCrit(std::move(other.validCrit)),
       result(std::move(other.result)),
+      bigTanhT_(other.bigTanhT_),
       trainingOrder_(std::move(other.trainingOrder_)),
       reshuffleTrainingOrder_(other.reshuffleTrainingOrder_),
       trainingRng_(std::move(other.trainingRng_)) {
@@ -149,6 +154,7 @@ MLP& MLP::operator=(MLP&& other) noexcept {
         calibCrit = std::move(other.calibCrit);
         validCrit = std::move(other.validCrit);
         result = std::move(other.result);
+        bigTanhT_ = other.bigTanhT_;
         trainingOrder_ = std::move(other.trainingOrder_);
         reshuffleTrainingOrder_ = other.reshuffleTrainingOrder_;
         trainingRng_ = std::move(other.trainingRng_);
@@ -216,6 +222,17 @@ void MLP::setActivations(const std::vector<activ_func_type>& funcs) {
         throw std::invalid_argument("[MLP] Activation vector length must match number of layers");
     }
     activFuncs = funcs;
+}
+
+/// Implements setBigTanhT.
+void MLP::setBigTanhT(double t) {
+    if (!std::isfinite(t) || t <= 0.0) {
+        throw std::invalid_argument("BIGTANH scale t must be finite and positive");
+    }
+    bigTanhT_ = t;
+    for (auto& layer : layers_) {
+        layer.setBigTanhT(t);
+    }
 }
 
 /**
@@ -465,6 +482,8 @@ bool MLP::saveWeightsCsv(const std::string &path) const {
     ofs << std::setprecision(12);
     // Optionally write a small header
     ofs << "# MLP weights CSV\n";
+    ofs << "#big_tanh_t," << std::setprecision(17) << bigTanhT_
+        << std::setprecision(12) << "\n";
     // Write per-layer weights; format: a comment line with layer index and dimensions, then rows of CSV
     for (size_t li = 0; li < layers_.size(); ++li) {
         const Eigen::MatrixXd &W = layers_[li].getWeights(); // ensure Layer::getWeights() is const
@@ -513,6 +532,10 @@ bool MLP::saveWeightsBinary(const std::string &path) const {
                 }
             }
         }
+        // Optional trailer: old readers ignore it, new readers recover BIGTANH t.
+        static constexpr char metadataMagic[8] = {'J','K','M','B','T','0','0','1'};
+        ofs.write(metadataMagic, sizeof(metadataMagic));
+        ofs.write(reinterpret_cast<const char*>(&bigTanhT_), sizeof(bigTanhT_));
         ofs.close();
         return true;
     } catch (const std::exception &ex) {
@@ -549,6 +572,8 @@ bool MLP::saveWeightsVectorCsv(const std::string &path) const {
         return false;
     }
     ofs << std::setprecision(12);
+    ofs << "#big_tanh_t," << std::setprecision(17) << bigTanhT_
+        << std::setprecision(12) << "\n";
 
     // save as column vector
     for (int i = 0; i < weightsVectorMlp.size(); ++i) {
@@ -584,6 +609,9 @@ bool MLP::saveWeightsVectorBinary(const std::string &path) const {
         int64_t len = weightsVectorMlp.size();
         ofs.write(reinterpret_cast<const char*>(&len), sizeof(len));
         ofs.write(reinterpret_cast<const char*>(weightsVectorMlp.data()), len * sizeof(double));
+        static constexpr char metadataMagic[8] = {'J','K','M','B','T','0','0','1'};
+        ofs.write(metadataMagic, sizeof(metadataMagic));
+        ofs.write(reinterpret_cast<const char*>(&bigTanhT_), sizeof(bigTanhT_));
         ofs.close();
         return true;
     } catch (const std::exception &ex) {
@@ -714,10 +742,16 @@ bool MLP::loadWeightsCsv(const std::string &wPath, const std::string &confPath) 
         Eigen::MatrixXd W;
     };
     std::vector<LayerInfo> infos;
+    bool hasSavedBigTanhT = false;
+    double savedBigTanhT = 1.0;
 
     while (std::getline(ifs, line)) {
         if (line.empty()) continue;
         if (line[0] == '#') {
+            if (line.rfind("#big_tanh_t,", 0) == 0) {
+                savedBigTanhT = std::stod(line.substr(std::string("#big_tanh_t,").size()));
+                hasSavedBigTanhT = true;
+            }
             if (line.rfind("#layer", 0) == 0) {
                 std::stringstream ss(line);
                 std::string token;
@@ -760,20 +794,39 @@ bool MLP::loadWeightsCsv(const std::string &wPath, const std::string &confPath) 
         return false;
     }
 
-    // Determine activation function
-    std::string loadAct = "LINEAR"; // fallback
+    // Determine the activation functions. With no config path, preserve the
+    // activations configured on this MLP instead of silently forcing LINEAR.
+    std::vector<activ_func_type> loadActivations = activFuncs;
     if (!confPath.empty()) {
         auto kv = parseIniToMap(confPath);
-        std::string sact;
-        std::string key = "activation";
-        for (char &c : key)
-            c = static_cast<char>(std::tolower((unsigned char)c));
+        auto it = kv.find("activation");
+        if (it != kv.end() && !it->second.empty()) {
+            loadActivations = strVecToActivationTypes(parseStringList(it->second));
+        }
+    } else if (loadActivations.empty()) {
+        loadActivations.assign(infos.size(), activ_func_type::LINEAR);
+        std::cerr << "[MLP::loadWeightsCsv] No configured activations; using LINEAR\n";
+    }
+    if (loadActivations.size() == 1 && infos.size() > 1) {
+        loadActivations.resize(infos.size(), loadActivations.front());
+    }
+    if (loadActivations.size() != infos.size()) {
+        std::cerr << "[MLP::loadWeightsCsv] Activation count does not match layer count\n";
+        return false;
+    }
 
-        auto it = kv.find(key);
-        if (it != kv.end()) sact = it->second;
-        if (!sact.empty()) loadAct = trimStr(sact);
-    } else {
-        std::cerr << "[MLP::loadWeightsCsv] confPath is empty, using default activation LINEAR\n";
+    const bool usesBigTanh = std::find(loadActivations.begin(), loadActivations.end(),
+                                      activ_func_type::BIGTANH) != loadActivations.end();
+    if (usesBigTanh && !hasSavedBigTanhT) {
+        std::cerr << "[MLP::loadWeightsCsv] BIGTANH weights are missing required #big_tanh_t metadata\n";
+        return false;
+    }
+    if (hasSavedBigTanhT) {
+        if (!std::isfinite(savedBigTanhT) || savedBigTanhT <= 0.0) {
+            std::cerr << "[MLP::loadWeightsCsv] Invalid BIGTANH scale in weights metadata\n";
+            return false;
+        }
+        bigTanhT_ = savedBigTanhT;
     }
 
     // Build layers from weights
@@ -792,7 +845,7 @@ bool MLP::loadWeightsCsv(const std::string &wPath, const std::string &confPath) 
             li.cols,
             li.rows,
             weight_init_type::RANDOM,
-            strToActivation(loadAct),
+            loadActivations[li.idx],
             0
         );
         layers_[li.idx].setWeights(li.W);
@@ -800,6 +853,8 @@ bool MLP::loadWeightsCsv(const std::string &wPath, const std::string &confPath) 
     }
 
     numLayers = nNeurons.size();
+    activFuncs = loadActivations;
+    setBigTanhT(bigTanhT_);
     return true;
 }
 
@@ -847,6 +902,17 @@ bool MLP::loadWeightsBinary(const std::string &wPath, const std::string &confPat
                 sact = it->second;
         }
         if (!sact.empty()) loadAct = trimStr(sact);
+        std::vector<activ_func_type> loadActivations = activFuncs;
+        if (!loadAct.empty()) {
+            loadActivations = strVecToActivationTypes(parseStringList(loadAct));
+        }
+        if (loadActivations.size() == 1 && L > 1) {
+            loadActivations.resize(L, loadActivations.front());
+        }
+        if (loadActivations.size() != L) {
+            std::cerr << "[MLP::loadWeightsBinary] Activation count does not match layer count\n";
+            return false;
+        }
 
         for (size_t i = 0; i < L; ++i) {
             uint64_t rows = 0, cols = 0;
@@ -875,12 +941,27 @@ bool MLP::loadWeightsBinary(const std::string &wPath, const std::string &confPat
                 /*numInputs=*/ static_cast<size_t>(cols),
                 /*numNeurons=*/ static_cast<size_t>(rows),
                 /*wInitType=*/ weight_init_type::RANDOM,
-                /*func=*/ strToActivation(loadAct), 
+                /*func=*/ loadActivations[i],
                 /*seed=*/ 0
             );
             layers_[i].setWeights(W);
         }
 
+        bool hasSavedBigTanhT = false;
+        char metadataMagic[8];
+        ifs.read(metadataMagic, sizeof(metadataMagic));
+        if (ifs && std::string(metadataMagic, sizeof(metadataMagic)) == "JKMBT001") {
+            ifs.read(reinterpret_cast<char*>(&bigTanhT_), sizeof(bigTanhT_));
+            hasSavedBigTanhT = static_cast<bool>(ifs);
+        }
+        const bool usesBigTanh = std::find(loadActivations.begin(), loadActivations.end(),
+                                          activ_func_type::BIGTANH) != loadActivations.end();
+        if (usesBigTanh && (!hasSavedBigTanhT || !std::isfinite(bigTanhT_) || bigTanhT_ <= 0.0)) {
+            std::cerr << "[MLP::loadWeightsBinary] BIGTANH weights are missing valid scale metadata\n";
+            return false;
+        }
+        activFuncs = loadActivations;
+        setBigTanhT(bigTanhT_);
         return true;
     } catch (const std::exception &ex) {
         std::cerr << "[MLP::loadWeightsBinary] Exception: " << ex.what() << "\n";
@@ -934,6 +1015,17 @@ bool MLP::loadWeightsVectorCsv(const std::string &wPath, const std::string &conf
 
     std::string sact = get("activation");
     if (!sact.empty()) loadAct = trimStr(sact);
+    std::vector<activ_func_type> loadActivations = activFuncs;
+    if (!loadAct.empty()) {
+        loadActivations = strVecToActivationTypes(parseStringList(loadAct));
+    }
+    if (loadActivations.size() == 1 && loadArch.size() > 1) {
+        loadActivations.resize(loadArch.size(), loadActivations.front());
+    }
+    if (loadActivations.size() != loadArch.size()) {
+        std::cerr << "[MLP::loadWeightsVectorCsv] Activation count does not match architecture\n";
+        return false;
+    }
 
     nNeurons = loadArch;
     numLayers = nNeurons.size();
@@ -942,11 +1034,24 @@ bool MLP::loadWeightsVectorCsv(const std::string &wPath, const std::string &conf
 
     std::vector<double> values;
     std::string line;
+    bool hasSavedBigTanhT = false;
     while (std::getline(ifs, line)) {
         if (line.empty()) continue;
+        if (line.rfind("#big_tanh_t,", 0) == 0) {
+            bigTanhT_ = std::stod(line.substr(std::string("#big_tanh_t,").size()));
+            hasSavedBigTanhT = true;
+            continue;
+        }
+        if (line[0] == '#') continue;
         values.push_back(std::stod(line));
     }
     ifs.close();
+    const bool usesBigTanh = std::find(loadActivations.begin(), loadActivations.end(),
+                                      activ_func_type::BIGTANH) != loadActivations.end();
+    if (usesBigTanh && (!hasSavedBigTanhT || !std::isfinite(bigTanhT_) || bigTanhT_ <= 0.0)) {
+        std::cerr << "[MLP::loadWeightsVectorCsv] BIGTANH weights are missing valid scale metadata\n";
+        return false;
+    }
 
     weightsVectorMlp.resize(values.size());
     for (size_t i = 0; i < values.size(); ++i) {
@@ -970,7 +1075,7 @@ bool MLP::loadWeightsVectorCsv(const std::string &wPath, const std::string &conf
             /*numInputs=*/ static_cast<size_t>(cols),
             /*numNeurons=*/ static_cast<size_t>(rows),
             /*wInitType=*/ weight_init_type::RANDOM,
-            /*func=*/ strToActivation(loadAct), 
+            /*func=*/ loadActivations[i],
             /*seed=*/ 0
         );
         layers_[i].setWeights(W);
@@ -990,11 +1095,13 @@ bool MLP::loadWeightsVectorCsv(const std::string &wPath, const std::string &conf
         /*numInputs=*/ static_cast<size_t>(cols0),
         /*numNeurons=*/ static_cast<size_t>(rows0),
         /*wInitType=*/ weight_init_type::RANDOM,
-        /*func=*/ strToActivation(loadAct),
+        /*func=*/ loadActivations[0],
         /*seed=*/ 0
     );
     layers_[0].setWeights(W0);
 
+    activFuncs = loadActivations;
+    setBigTanhT(bigTanhT_);
     return true;
 }
 
@@ -1085,7 +1192,8 @@ Eigen::VectorXd MLP::initMLP(const Eigen::VectorXd& input, int rngSeed) {
         layers_[i].calculateLayerOutput(activFuncs[i]);
         currentOutput = layers_[i].getOutput();
     }
-   
+
+    setBigTanhT(bigTanhT_);
     return currentOutput;
 }
 

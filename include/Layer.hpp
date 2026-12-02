@@ -40,7 +40,8 @@ enum class activ_func_type
     LOGSIG,    //!< f(x) = sigmoid(x)^2
     SECH,      //!< f(x) = 2 / (exp(x) + exp(-x))
     WAVE,      //!< f(x) = (1 - x^2) * exp(-x^2)
-    LEAKYRELU  //!< f(x) = max(0.01 * x, x)
+    LEAKYRELU, //!< f(x) = max(0.01 * x, x)
+    BIGTANH    //!< f(x) = 3t * tanh(x / (3t)), t > 0
 }; //!< All activation functions
 
 /// Array containing every activation function, e.g. for iterating over all of them during hyperparameter search.
@@ -58,7 +59,8 @@ const activ_func_type all_activ_func[]{
     activ_func_type::LOGSIG,
     activ_func_type::SECH,
     activ_func_type::WAVE,
-    activ_func_type::LEAKYRELU
+    activ_func_type::LEAKYRELU,
+    activ_func_type::BIGTANH
 };
 const unsigned numActivFunc = std::size(all_activ_func); //!< Total number of activation functions
 
@@ -268,6 +270,15 @@ public:
      */
     Eigen::VectorXd getActivationDerivative();
 
+    /// Set the positive scale parameter t used by BIGTANH.
+    /**
+     * BIGTANH evaluates f(x) = 3t*tanh(x/(3t)). The value is fixed for a
+     * model and must be persisted together with its weights.
+     * @throw std::invalid_argument If t is non-finite or non-positive.
+     */
+    void setBigTanhT(double t);
+    double getBigTanhT() const { return bigTanhT_; }  //!< Get BIGTANH's scale t
+
     /// Reset the Adam optimizer state (MtForAdam, VtForAdam and the step counter) to zero.
     /**
      * After resetting, the next updateAdam() call is treated as step 1 again,
@@ -308,6 +319,7 @@ private:
     Eigen::MatrixXd VtForAdam;  //!< Vt parameter for every weight in ADAM algorithm
     std::uint64_t adamIteration_ = 0;  //!< Number of Adam updates applied (Adam's bias-correction step counter)
     Eigen::MatrixXd previousWeights; //!< The weight matrix saved from the previous training step (used for momentum)
+    double bigTanhT_ = 1.0;  //!< Positive calibration-derived t in BIGTANH: 3t*tanh(x/(3t))
 };
 
 #endif // LAYER_HPP

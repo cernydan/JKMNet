@@ -6,6 +6,7 @@
 #include <iostream>
 #include <random>
 #include <cmath>
+#include <stdexcept>
 
 using namespace std;
 
@@ -24,7 +25,8 @@ Layer::Layer()
       MtForAdam(),
       VtForAdam(),
       adamIteration_(0),
-      previousWeights() {
+      previousWeights(),
+      bigTanhT_(1.0) {
 }
 
 /**
@@ -48,7 +50,8 @@ Layer::Layer(const Layer& other): weights(),
       MtForAdam(),
       VtForAdam(),
       adamIteration_(0),
-      previousWeights()  {
+      previousWeights(),
+      bigTanhT_(1.0)  {
 
     weights = other.weights;
     inputs = other.inputs;
@@ -62,6 +65,7 @@ Layer::Layer(const Layer& other): weights(),
     MtForAdam = other.MtForAdam;
     adamIteration_ = other.adamIteration_;
     previousWeights = other.previousWeights;
+    bigTanhT_ = other.bigTanhT_;
 
 }
 
@@ -83,7 +87,8 @@ Layer& Layer::operator=(const Layer& other){
         VtForAdam      = other.VtForAdam;
         adamIteration_ = other.adamIteration_;
         previousWeights = other.previousWeights;
-    
+        bigTanhT_ = other.bigTanhT_;
+
   }
   return *this;
 
@@ -104,7 +109,8 @@ Layer::Layer(Layer&& other) noexcept
       MtForAdam(std::move(other.MtForAdam)),
       VtForAdam(std::move(other.VtForAdam)),
       adamIteration_(other.adamIteration_),
-      previousWeights(std::move(other.previousWeights)) {
+      previousWeights(std::move(other.previousWeights)),
+      bigTanhT_(other.bigTanhT_) {
 
     other.adamIteration_ = 0;
 }
@@ -128,7 +134,8 @@ Layer& Layer::operator=(Layer&& other) noexcept {
         adamIteration_ = other.adamIteration_;
         other.adamIteration_ = 0;
         previousWeights = std::move(other.previousWeights);
-    
+        bigTanhT_ = other.bigTanhT_;
+
   }
   return *this;
 } 
@@ -153,6 +160,7 @@ std::string Layer::activationName(activ_func_type f) {
       case activ_func_type::SECH: return "SECH";
       case activ_func_type::WAVE: return "WAVE";
       case activ_func_type::LEAKYRELU: return "LEAKYRELU";
+      case activ_func_type::BIGTANH: return "BIGTANH";
 
     }
     return "Unknown";
@@ -541,6 +549,12 @@ Eigen::VectorXd Layer::setActivationFunction(const Eigen::VectorXd& weightedSum,
             activatedOutput = activatedOutput.array().unaryExpr([](double x) { return x > 0.0 ? x : 0.01 * x; });
             break;
 
+        case activ_func_type::BIGTANH: {  // f(x) = 3t * tanh(x / (3t))
+            const double a = 3.0 * bigTanhT_;
+            activatedOutput = activatedOutput.array().unaryExpr([a](double x) { return a * std::tanh(x / a); });
+            break;
+        }
+
         default:
             std::cerr << "[Error]: Unknown activation function type!" << std::endl;
             break;
@@ -628,6 +642,15 @@ Eigen::VectorXd Layer::setActivFunDeriv(const Eigen::VectorXd& weightedSum, acti
         case activ_func_type::LEAKYRELU:  // f'(x) = 0.01 for x <= 0 ; f'(x) = 1 for x > 0
             derivatedOutput = derivatedOutput.array().unaryExpr([](double x) { return x > 0.0 ? 1.0 : 0.01; });
             break;
+
+        case activ_func_type::BIGTANH: {  // f'(x) = 1 - tanh(x / (3t))^2
+            const double a = 3.0 * bigTanhT_;
+            derivatedOutput = derivatedOutput.array().unaryExpr([a](double x) {
+                const double u = std::tanh(x / a);
+                return 1.0 - u * u;
+            });
+            break;
+        }
 
         default:
             std::cerr << "[Error]: Unknown activation function type!" << std::endl;
@@ -746,4 +769,11 @@ Eigen::VectorXd Layer::getActivationDerivative() {
     return setActivFunDeriv(activations, activ_func);
 }
 
+/// Implements setBigTanhT.
+void Layer::setBigTanhT(double t) {
+    if (!std::isfinite(t) || t <= 0.0) {
+        throw std::invalid_argument("BIGTANH scale t must be finite and positive");
+    }
+    bigTanhT_ = t;
+}
 
