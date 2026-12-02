@@ -209,6 +209,7 @@ inline activ_func_type strToActivation(const std::string &s) {
     if (u == "LOGSIG") return activ_func_type::LOGSIG;
     if (u == "SECH") return activ_func_type::SECH;
     if (u == "WAVE") return activ_func_type::WAVE;
+    if (u == "BIGTANH") return activ_func_type::BIGTANH;
 
     throw std::runtime_error("Unknown activation: " + s);
 }

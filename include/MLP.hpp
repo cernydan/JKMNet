@@ -89,6 +89,13 @@ class MLP {
          * @see activ_func_type
          */
         void setActivations(const std::vector<activ_func_type>& funcs);
+        /// Set BIGTANH's positive scale t for every layer.
+        /**
+         * The value is retained for future initMLP/load operations and propagated
+         * to layers that already exist. It is ignored by other activations.
+         */
+        void setBigTanhT(double t);
+        double getBigTanhT() const { return bigTanhT_; }  //!< Get BIGTANH's scale t
         /// Set the weight initialization scheme of each layer.
         /**
          * @param wInits One init type per layer; must match the architecture size.
@@ -625,6 +632,7 @@ class MLP {
         double objectiveAlpha_ = 0.5;     //!< Alpha weighting parameter for combined losses
         double objectiveAlpha2_ = 0.33;   //!< Second alpha parameter for the curvature term
         double objectiveEpsilon_ = 1e-8;  //!< Numerical stabilizer used inside the objective gradients
+        double bigTanhT_ = 1.0;           //!< Positive calibration-derived BIGTANH scale
 
         std::vector<int> trainingOrder_;         //!< Base logical pattern order; empty means identity
         bool reshuffleTrainingOrder_ = false;    //!< Whether each epoch gets a new order

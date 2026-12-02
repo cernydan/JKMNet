@@ -19,6 +19,37 @@
 
 using namespace std;
 
+namespace {
+
+/// Maximum absolute calibration input, with a safe positive BIGTANH fallback.
+double bigTanhInputScale(const Eigen::MatrixXd& values) {
+    if (values.size() == 0) {
+        throw std::invalid_argument("Cannot calculate BIGTANH scale from an empty input matrix");
+    }
+    if (!values.allFinite()) {
+        throw std::invalid_argument("Cannot calculate BIGTANH scale from non-finite inputs");
+    }
+    return std::max(values.cwiseAbs().maxCoeff(), 1e-8);
+}
+
+/// LSTM calibration data contain one input matrix per pattern.
+double bigTanhInputScale(const std::vector<Eigen::MatrixXd>& windows) {
+    if (windows.empty()) {
+        throw std::invalid_argument("Cannot calculate BIGTANH scale from empty LSTM calibration data");
+    }
+    double result = 0.0;
+    for (const auto& window : windows) {
+        result = std::max(result, bigTanhInputScale(window));
+    }
+    return result;
+}
+
+bool usesBigTanh(const std::vector<activ_func_type>& activations) {
+    return std::find(activations.begin(), activations.end(), activ_func_type::BIGTANH) != activations.end();
+}
+
+} // anonymous namespace
+
 /// Default constructor; leaves the object unconfigured.
 JKMNet::JKMNet(){
 
@@ -138,6 +169,7 @@ TrainingResult JKMNet::trainAdamOnlineSplit(
     int inputSize = static_cast<int>(X.cols()); // each pattern is a row of inputs (flattened)
     Eigen::VectorXd zeroIn = Eigen::VectorXd::Zero(inputSize);
     mlp.initMLP(zeroIn, rngSeed);
+    mlp.setBigTanhT(bigTanhInputScale(X));
 
     const std::vector<int> trainingOrder = Data::makeOversampledTrainIndices(
         Y, cfg_.oversample_quantile, cfg_.oversample_multiplier);
@@ -238,6 +270,7 @@ TrainingResult JKMNet::trainAdamBatchSplit(
     int inputSize = static_cast<int>(X.cols()); // each pattern is a row of inputs (flattened)
     Eigen::VectorXd zeroIn = Eigen::VectorXd::Zero(inputSize);
     mlp.initMLP(zeroIn, rngSeed);
+    mlp.setBigTanhT(bigTanhInputScale(X));
 
     const std::vector<int> trainingOrder = Data::makeOversampledTrainIndices(
         Y, cfg_.oversample_quantile, cfg_.oversample_multiplier);
@@ -330,6 +363,7 @@ void JKMNet::KFold(
             int inputSize = static_cast<int>(trainInps.cols()); // each pattern is a row of inputs (flattened)
             Eigen::VectorXd zeroIn = Eigen::VectorXd::Zero(inputSize);
             testMlp.initMLP(zeroIn, seed);
+            testMlp.setBigTanhT(bigTanhInputScale(trainInps));
 
             const std::vector<int> foldTrainingOrder = Data::makeOversampledTrainIndices(
                 trainOuts, cfg_.oversample_quantile, cfg_.oversample_multiplier);
@@ -495,6 +529,13 @@ void JKMNet::ensembleRunMlpVector(){
 
     std::cout << "-> Data transformed." << std::endl;
 
+    const std::vector<activ_func_type> configuredActivations = strVecToActivationTypes(cfg_.activation);
+    const double bigTanhT = bigTanhInputScale(X_train_trans);
+    if (usesBigTanh(configuredActivations)) {
+        std::cout << "-> BIGTANH scale from transformed calibration inputs: t = "
+                  << bigTanhT << std::endl;
+    }
+
     // Output column labels "h1", "h2", ... used as CSV headers everywhere
     std::vector<std::string> colNames;
     for (int c = 0; c < Y_train.cols(); ++c) {
@@ -568,6 +609,11 @@ void JKMNet::ensembleRunMlpVector(){
 
         mlps_[run].setTrainingOrder(trainingOrder, cfg_.shuffle,
                                    baseOrderSeed + run * 1000003u);
+        mlps_[run].setBigTanhT(bigTanhT);
+        if (usesBigTanh(configuredActivations)) {
+            logFile << "BIGTANH t (maximum absolute transformed calibration input): "
+                    << bigTanhT << "\n";
+        }
         logFile << "Training order: " << trainingOrder.size()
                 << " pattern occurrences per epoch (reshuffle: "
                 << (cfg_.shuffle ? "true" : "false") << ")\n";
@@ -967,6 +1013,13 @@ void JKMNet::ensembleLstmFirstTest(){
 
     std::cout << "-> Data split into training and validation sets." << std::endl;
 
+    const std::vector<activ_func_type> configuredActivations = strVecToActivationTypes(cfg_.activation);
+    const double bigTanhT = bigTanhInputScale(X_train);
+    if (usesBigTanh(configuredActivations)) {
+        std::cout << "-> BIGTANH scale from transformed calibration windows: t = "
+                  << bigTanhT << std::endl;
+    }
+
     // Select oversampled training windows using output values only. Invert the
     // global transform first so the configured quantile refers to output units.
     Eigen::MatrixXd Y_train_selection = Y_train;
@@ -1033,6 +1086,11 @@ void JKMNet::ensembleLstmFirstTest(){
         data_.logRunSettings(logFile, cfg_, run_id_integer);
 
         logFile << "Run " << run_id << " starting...\n";
+        mlps_[run].setBigTanhT(bigTanhT);
+        if (usesBigTanh(configuredActivations)) {
+            logFile << "BIGTANH t (maximum absolute transformed calibration input): "
+                    << bigTanhT << "\n";
+        }
 
         // Train
         logFile << "-> Training starting...\n";
@@ -1286,6 +1344,14 @@ void JKMNet::ensembleLstmPastFutureTest(){
 
     std::cout << "-> Data split into training and validation sets." << std::endl;
 
+    const std::vector<activ_func_type> configuredActivations = strVecToActivationTypes(cfg_.activation);
+    const double bigTanhT = std::max(bigTanhInputScale(X_trainPast),
+                                     bigTanhInputScale(X_trainFuture));
+    if (usesBigTanh(configuredActivations)) {
+        std::cout << "-> BIGTANH scale from transformed past/future calibration windows: t = "
+                  << bigTanhT << std::endl;
+    }
+
     // Select oversampled training windows using output values only, in the
     // pre-transform output units when inversion is available.
     Eigen::MatrixXd Y_train_selection = Y_train;
@@ -1367,6 +1433,11 @@ void JKMNet::ensembleLstmPastFutureTest(){
         data_.logRunSettings(logFile, cfg_, run_id_integer);
 
         logFile << "Run " << run_id << " starting...\n";
+        mlps_[run].setBigTanhT(bigTanhT);
+        if (usesBigTanh(configuredActivations)) {
+            logFile << "BIGTANH t (maximum absolute transformed calibration input): "
+                    << bigTanhT << "\n";
+        }
 
         // Train
         logFile << "-> Training starting...\n";

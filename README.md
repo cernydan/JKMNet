@@ -132,6 +132,16 @@ is above that quantile. `oversample_multiplier = 10` gives each selected pattern
 total occurrences (the original plus nine copies) in every epoch. Validation patterns
 are never duplicated.
 
+The experimental `BIGTANH` activation is available in per-layer `activation` lists:
+```ini
+activation = BIGTANH, LINEAR
+```
+It computes `3t * tanh(x / (3t))`, with derivative `1 - tanh(x / (3t))^2`.
+The positive `t` is the maximum absolute value in the **transformed calibration
+inputs** (minimum `1e-8`), is shared by the ensemble, and is saved with the model
+weights. For LSTM models it applies to the readout MLP, not to the LSTM cells;
+past and future calibration windows are used to determine it.
+
 ---
 
 ## 🧠 Example Workflow
