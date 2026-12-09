@@ -87,6 +87,19 @@ double Metrics::pi(const Eigen::VectorXd& y_true, const Eigen::VectorXd& y_pred)
     return 1.0 - (mse_model / mse_persist);
 }
 
+/// Fixed-origin persistence index. Each sample uses its own last known target,
+/// repeated for the horizon column being evaluated.
+double Metrics::pi_fixed(const Eigen::VectorXd& y_true,
+                         const Eigen::VectorXd& y_pred,
+                         const Eigen::VectorXd& lastKnownBeforeOrigin) {
+    if (y_true.size() != y_pred.size())
+        throw std::invalid_argument("Metrics::pi_fixed: vector sizes differ");
+    if (lastKnownBeforeOrigin.size() != y_true.size())
+        throw std::invalid_argument("Metrics::pi_fixed: baseline size does not match observations");
+
+    return 1.0 - (mse(y_true, y_pred) / mse(y_true, lastKnownBeforeOrigin));
+}
+
 /// Nash–Sutcliffe efficiency between two vectors.
 /**
  * @throw std::invalid_argument If the vector sizes differ.
@@ -714,7 +727,7 @@ size_t Metrics::epochMetricRowIndex(int epoch, int metricsAfterXEpochs, int maxI
 }
 
 /**
- * Allocate the 14 metric matrices (0-6 calib, 7-13 valid), NaN-prefilled so
+ * Allocate the 16 metric matrices (0-7 calib, 8-15 valid), NaN-prefilled so
  * that tail rows after an early-converged training read as NA, not garbage
  */
 std::vector<Eigen::MatrixXd> Metrics::initEpochMetrics(int maxIterations, int metricsAfterXEpochs, int nOutputs) {
@@ -722,8 +735,8 @@ std::vector<Eigen::MatrixXd> Metrics::initEpochMetrics(int maxIterations, int me
         return {};  // recording disabled
     size_t rows = epochMetricRows(maxIterations, metricsAfterXEpochs);
     std::vector<Eigen::MatrixXd> resultMetrics;
-    resultMetrics.reserve(14);
-    for (int i = 0; i < 14; ++i) {
+    resultMetrics.reserve(16);
+    for (int i = 0; i < 16; ++i) {
         Eigen::MatrixXd prepMat = Eigen::MatrixXd::Constant(
             static_cast<Eigen::Index>(rows), nOutputs,
             std::numeric_limits<double>::quiet_NaN());
@@ -733,15 +746,16 @@ std::vector<Eigen::MatrixXd> Metrics::initEpochMetrics(int maxIterations, int me
 }
 
 /**
- * Compute the 7 metrics (MSE, RMSE, PI, NS, KGE, PBIAS, RSR) per output column
- * for calibration (matrices 0-6) and validation (7-13) and store them into row `row`
+ * Compute 8 metrics (MSE, RMSE, PI, PI_fixed, NS, KGE, PBIAS, RSR) per output column
+ * for calibration (matrices 0-7) and validation (8-15) and store them into row `row`
  */
 void Metrics::fillEpochMetricRow(std::vector<Eigen::MatrixXd> &resultMetrics, size_t row,
     const Eigen::MatrixXd &YtrueCal, const Eigen::MatrixXd &YpredCal,
-    const Eigen::MatrixXd &YtrueVal, const Eigen::MatrixXd &YpredVal)
+    const Eigen::MatrixXd &YtrueVal, const Eigen::MatrixXd &YpredVal,
+    const Eigen::VectorXd &persistenceCal, const Eigen::VectorXd &persistenceVal)
 {
-    if (resultMetrics.size() != 14)
-        throw std::invalid_argument("Metrics::fillEpochMetricRow: expected 14 metric matrices");
+    if (resultMetrics.size() != 16)
+        throw std::invalid_argument("Metrics::fillEpochMetricRow: expected 16 metric matrices");
     if (YtrueCal.rows() != YpredCal.rows() || YtrueCal.cols() != YpredCal.cols() ||
         YtrueVal.rows() != YpredVal.rows() || YtrueVal.cols() != YpredVal.cols())
         throw std::invalid_argument("Metrics::fillEpochMetricRow: matrix dimensions must match");
@@ -750,41 +764,48 @@ void Metrics::fillEpochMetricRow(std::vector<Eigen::MatrixXd> &resultMetrics, si
     if (row >= static_cast<size_t>(resultMetrics[0].rows()))
         throw std::out_of_range("Metrics::fillEpochMetricRow: row out of range");
 
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const bool fixedCalAvailable = persistenceCal.size() == YtrueCal.rows();
+    const bool fixedValAvailable = persistenceVal.size() == YtrueVal.rows();
     for (int c = 0; c < YtrueCal.cols(); ++c) {
         resultMetrics[0](row, c)  = mse(YtrueCal.col(c).eval(), YpredCal.col(c).eval());
         resultMetrics[1](row, c)  = rmse(YtrueCal.col(c).eval(), YpredCal.col(c).eval());
         resultMetrics[2](row, c)  = pi(YtrueCal.col(c).eval(), YpredCal.col(c).eval());
-        resultMetrics[3](row, c)  = ns(YtrueCal.col(c).eval(), YpredCal.col(c).eval());
-        resultMetrics[4](row, c)  = kge(YtrueCal.col(c).eval(), YpredCal.col(c).eval());
-        resultMetrics[5](row, c)  = pbias(YtrueCal.col(c).eval(), YpredCal.col(c).eval());
-        resultMetrics[6](row, c)  = rsr(YtrueCal.col(c).eval(), YpredCal.col(c).eval());
+        resultMetrics[3](row, c)  = fixedCalAvailable
+            ? pi_fixed(YtrueCal.col(c).eval(), YpredCal.col(c).eval(), persistenceCal) : nan;
+        resultMetrics[4](row, c)  = ns(YtrueCal.col(c).eval(), YpredCal.col(c).eval());
+        resultMetrics[5](row, c)  = kge(YtrueCal.col(c).eval(), YpredCal.col(c).eval());
+        resultMetrics[6](row, c)  = pbias(YtrueCal.col(c).eval(), YpredCal.col(c).eval());
+        resultMetrics[7](row, c)  = rsr(YtrueCal.col(c).eval(), YpredCal.col(c).eval());
 
-        resultMetrics[7](row, c)  = mse(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
-        resultMetrics[8](row, c)  = rmse(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
-        resultMetrics[9](row, c)  = pi(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
-        resultMetrics[10](row, c) = ns(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
-        resultMetrics[11](row, c) = kge(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
-        resultMetrics[12](row, c) = pbias(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
-        resultMetrics[13](row, c) = rsr(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
+        resultMetrics[8](row, c)  = mse(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
+        resultMetrics[9](row, c)  = rmse(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
+        resultMetrics[10](row, c) = pi(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
+        resultMetrics[11](row, c) = fixedValAvailable
+            ? pi_fixed(YtrueVal.col(c).eval(), YpredVal.col(c).eval(), persistenceVal) : nan;
+        resultMetrics[12](row, c) = ns(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
+        resultMetrics[13](row, c) = kge(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
+        resultMetrics[14](row, c) = pbias(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
+        resultMetrics[15](row, c) = rsr(YtrueVal.col(c).eval(), YpredVal.col(c).eval());
     }
 }
 
 /**
- * Save the 14 "*_epochs" files for one run (one file per metric per split)
+ * Save the 16 "*_epochs" files for one run (one file per metric per split)
  */
 void Metrics::saveEpochMetricFiles(const std::string &metricsCalBase, const std::string &metricsValBase,
     int runIndex, const std::vector<Eigen::MatrixXd> &resultMetrics)
 {
     if (resultMetrics.empty())
         return;  // recording was disabled
-    if (resultMetrics.size() != 14)
-        throw std::invalid_argument("Metrics::saveEpochMetricFiles: expected 14 metric matrices");
+    if (resultMetrics.size() != 16)
+        throw std::invalid_argument("Metrics::saveEpochMetricFiles: expected 16 metric matrices");
 
-    static const char* names[7] = {"MSE", "RMSE", "PI", "NS", "KGE", "PBIAS", "RSR"};
-    for (int i = 0; i < 7; ++i) {
+    static const char* names[8] = {"MSE", "RMSE", "PI", "PI_fixed", "NS", "KGE", "PBIAS", "RSR"};
+    for (int i = 0; i < 8; ++i) {
         saveMetricsCsv(makeMetricFilename(metricsCalBase, runIndex, std::string(names[i]) + "_epochs"),
                        resultMetrics[i]);
         saveMetricsCsv(makeMetricFilename(metricsValBase, runIndex, std::string(names[i]) + "_epochs"),
-                       resultMetrics[7 + i]);
+                       resultMetrics[8 + i]);
     }
 }
