@@ -83,6 +83,23 @@ class Metrics {
          */
         static double pi(const Eigen::VectorXd& y_true, const Eigen::VectorXd& y_pred);
 
+        /// Fixed-origin persistence index for multi-horizon forecasts.
+        /**
+         * Every sample has its own last target observed before its forecast
+         * origin. For each output horizon independently, that sample's baseline
+         * is held constant: y_persist[i] = lastKnownBeforeOrigin[i].
+         *
+         * PI_fixed = 1 - MSE(y_true,y_pred) / MSE(y_true,lastKnownBeforeOrigin).
+         * This is the operational multi-horizon baseline; unlike pi(), it never
+         * substitutes real future observations into the persistence forecast.
+         *
+         * @param lastKnownBeforeOrigin One baseline value per sample, in the
+         *        same original units and row order as y_true/y_pred.
+         */
+        static double pi_fixed(const Eigen::VectorXd& y_true,
+                               const Eigen::VectorXd& y_pred,
+                               const Eigen::VectorXd& lastKnownBeforeOrigin);
+
         //!< NI - Nash–Sutcliffe Efficiency
 
         /// Nash–Sutcliffe efficiency between two vectors (element-wise).
@@ -294,12 +311,14 @@ class Metrics {
         static size_t epochMetricRows(int maxIterations, int metricsAfterXEpochs);  //!< Number of recorded rows (ceil(maxIterations / metricsAfterXEpochs))
         static bool isEpochMetricRecord(int epoch, int metricsAfterXEpochs, int maxIterations);  //!< True for 1-based epoch if metrics should be recorded: every metricsAfterXEpochs-th epoch and always the final epoch
         static size_t epochMetricRowIndex(int epoch, int metricsAfterXEpochs, int maxIterations);  //!< Row index in the result matrices for a 1-based recording epoch
-        static std::vector<Eigen::MatrixXd> initEpochMetrics(int maxIterations, int metricsAfterXEpochs, int nOutputs);  //!< Allocate the 14 metric matrices (7 calib + 7 valid), NaN-prefilled
+        static std::vector<Eigen::MatrixXd> initEpochMetrics(int maxIterations, int metricsAfterXEpochs, int nOutputs);  //!< Allocate 16 metric matrices (8 calib + 8 valid), NaN-prefilled
         static void fillEpochMetricRow(std::vector<Eigen::MatrixXd> &resultMetrics, size_t row,
             const Eigen::MatrixXd &YtrueCal, const Eigen::MatrixXd &YpredCal,
-            const Eigen::MatrixXd &YtrueVal, const Eigen::MatrixXd &YpredVal);  //!< Compute the 7 metrics per output column and store them into row `row` of all 14 matrices
+            const Eigen::MatrixXd &YtrueVal, const Eigen::MatrixXd &YpredVal,
+            const Eigen::VectorXd &persistenceCal = Eigen::VectorXd{},
+            const Eigen::VectorXd &persistenceVal = Eigen::VectorXd{});  //!< Compute 8 metrics per output column and store them into row `row` of all 16 matrices
         static void saveEpochMetricFiles(const std::string &metricsCalBase, const std::string &metricsValBase,
-            int runIndex, const std::vector<Eigen::MatrixXd> &resultMetrics);  //!< Save the 14 "*_epochs" files (MSE, RMSE, PI, NS, KGE, PBIAS, RSR × calib/valid) for one run
+            int runIndex, const std::vector<Eigen::MatrixXd> &resultMetrics);  //!< Save 16 "*_epochs" files (MSE, RMSE, PI, PI_fixed, NS, KGE, PBIAS, RSR × calib/valid) for one run
 
         //Eigen::VectorXd calcMetricsAll(); //<! Calculate all metrics
 

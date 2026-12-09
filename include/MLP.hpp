@@ -49,6 +49,8 @@ struct EpochMetricContext {
     std::function<Eigen::MatrixXd(const Eigen::MatrixXd&)> prepValPreds;  //!< Postprocess validation predictions (inverse transform) before metrics
     Eigen::MatrixXd YtrueCalOrig;  //!< Calibration ground truth in original units, chronological order; empty = use Ytrain
     Eigen::MatrixXd YtrueValOrig;  //!< Validation ground truth in original units; empty = use Yval
+    Eigen::VectorXd YpersistCalOrig; //!< Last observed target before each calibration forecast origin; chronological order
+    Eigen::VectorXd YpersistValOrig; //!< Last observed target before each validation forecast origin
 };
 
 class MLP {
@@ -414,9 +416,9 @@ class MLP {
          * @param maxError Early-stopping error threshold (on calibration).
          * @param learningRate Adam step size.
          * @param metricsAfterXEpochs Metric evaluation interval in epochs.
-         * @return Vector with row-per-epoch metric matrices; index 0..13 =
-         *         [MSE, RMSE, PI, NS, KGE, PBIAS, RSR] for calibration (0-6)
-         *         and validation (7-13).
+         * @return Vector with row-per-epoch metric matrices; index 0..15 =
+         *         [MSE, RMSE, PI, PI_fixed, NS, KGE, PBIAS, RSR] for calibration (0-7)
+         *         and validation (8-15).
          */
         std::vector<Eigen::MatrixXd> onlineAdamEpochVal(
             const Eigen::MatrixXd &Xtrain,

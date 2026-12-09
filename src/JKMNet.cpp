@@ -48,6 +48,53 @@ bool usesBigTanh(const std::vector<activ_func_type>& activations) {
     return std::find(activations.begin(), activations.end(), activ_func_type::BIGTANH) != activations.end();
 }
 
+/// Last physical target observed before each forecast origin, in original units.
+/// anchorShift is -minOff for makeMats and timeSteps for LSTM window builders.
+std::pair<Eigen::VectorXd, Eigen::VectorXd> makePersistenceBaselineVectors(
+    Data& data,
+    const std::vector<int>& patternIndices,
+    const std::vector<int>& calibrationOrder,
+    int calibrationPatternCount,
+    int anchorShift,
+    const VarScaler* outputScaler = nullptr,
+    bool inverseWithGlobalTransform = false)
+{
+    const Eigen::MatrixXd raw = data.numericData();
+    if (raw.cols() == 0)
+        throw std::runtime_error("Cannot build fixed-origin persistence baselines without a target column");
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    auto build = [&](bool calibration) {
+        const size_t count = calibration
+            ? static_cast<size_t>(calibrationPatternCount)
+            : static_cast<size_t>(patternIndices.size() - calibrationPatternCount);
+        Eigen::VectorXd values(static_cast<int>(count));
+        for (size_t i = 0; i < count; ++i) {
+            const size_t patternPosition = calibration && !calibrationOrder.empty()
+                ? static_cast<size_t>(calibrationOrder[i])
+                : static_cast<size_t>(calibrationPatternCount) + i;
+            if (patternPosition >= patternIndices.size())
+                throw std::out_of_range("Persistence pattern index exceeds the pattern index buffer");
+            const int origin = patternIndices[patternPosition] + anchorShift;
+            values(static_cast<int>(i)) = (origin > 0 && origin <= raw.rows())
+                ? raw(origin - 1, raw.cols() - 1)
+                : nan;
+        }
+
+        if (outputScaler != nullptr) {
+            values = data.inverseTransformOutputs(Eigen::MatrixXd(values), *outputScaler).col(0);
+        } else if (inverseWithGlobalTransform) {
+            values = data.inverseTransformOutputs(Eigen::MatrixXd(values)).col(0);
+        }
+        if (calibration && !calibrationOrder.empty()) {
+            values = data.unshuffleMatrix(Eigen::MatrixXd(values), calibrationOrder).col(0);
+        }
+        return values;
+    };
+
+    return {build(true), build(false)};
+}
+
 } // anonymous namespace
 
 /// Default constructor; leaves the object unconfigured.
@@ -471,9 +518,9 @@ void JKMNet::init_mlpsForLSTM(unsigned lstmOutputSize){
  *   units, and both the predictions and the per-metric rows (MSE, RMSE, PI,
  *   NS, KGE, PBIAS, RSR) are saved. Final weights are stored per run.
  *
- * @note In *EpochVal trainers the resultMetrics vector is indexed 0..13 as
- *   [MSE, RMSE, PI, NS, KGE, PBIAS, RSR] for calibration (0-6) and validation
- *   (7-13) — the order must match MLP::onlineAdamEpochVal and friends.
+ * @note In *EpochVal trainers the resultMetrics vector is indexed 0..15 as
+ *   [MSE, RMSE, PI, PI_fixed, NS, KGE, PBIAS, RSR] for calibration (0-7) and validation
+ *   (8-15) — the order must match MLP::onlineAdamEpochVal and friends.
  */
 void JKMNet::ensembleRunMlpVector(){
     std::cout << "The number of threads is " << nthreads_ << std::endl;
@@ -557,6 +604,14 @@ void JKMNet::ensembleRunMlpVector(){
     data_.saveVector(pat_indices, cfg_.pattern_indices);
     std::cout << "-> Real calibration and validation data saved." << std::endl;
 
+    int minOffset = 0;
+    for (const auto& offsets : cfg_.input_numbers) {
+        for (int offset : offsets) minOffset = std::min(minOffset, offset);
+    }
+    auto [Y_persist_calib, Y_persist_valid] = makePersistenceBaselineVectors(
+        data_, pat_indices, calIdxForUnshuffle, static_cast<int>(Y_train.rows()),
+        -minOffset);
+
     // Context for epoch metrics: metrics in original units, calibration side in
     // chronological (unshuffled) order so order-sensitive metrics (PI) get a
     // meaningful persistence baseline. Y_true_calib_save/Y_true_valid_save are
@@ -564,6 +619,8 @@ void JKMNet::ensembleRunMlpVector(){
     EpochMetricContext epochCtx;
     epochCtx.YtrueCalOrig = Y_true_calib_save;
     epochCtx.YtrueValOrig = Y_true_valid_save;
+    epochCtx.YpersistCalOrig = Y_persist_calib;
+    epochCtx.YpersistValOrig = Y_persist_valid;
     epochCtx.prepCalPreds = [this, &train_scalers, &calIdxForUnshuffle](const Eigen::MatrixXd &P) {
         Eigen::MatrixXd out = P;
         try {
@@ -768,12 +825,13 @@ void JKMNet::ensembleRunMlpVector(){
 
         // Compute all metrics per output column (one row per run,
         // written into per-metric CSV files)
-        std::vector<double> mseVals, rmseVals, piVals, nsVals, kgeVals, pbiasVals, rsrVals;
+        std::vector<double> mseVals, rmseVals, piVals, piFixedVals, nsVals, kgeVals, pbiasVals, rsrVals;
 
         for (int c = 0; c < Y_true_calib.cols(); ++c) {
             mseVals.push_back(Metrics::mse(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
             rmseVals.push_back(Metrics::rmse(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
             piVals.push_back(Metrics::pi(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
+            piFixedVals.push_back(Metrics::pi_fixed(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval(), Y_persist_calib));
             nsVals.push_back(Metrics::ns(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
             kgeVals.push_back(Metrics::kge(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
             pbiasVals.push_back(Metrics::pbias(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
@@ -783,6 +841,7 @@ void JKMNet::ensembleRunMlpVector(){
         std::string mseFile   = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "MSE");
         std::string rmseFile  = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "RMSE");
         std::string piFile    = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "PI");
+        std::string piFixedFile = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "PI_fixed");
         std::string nsFile    = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "NS");
         std::string kgeFile   = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "KGE");
         std::string pbiasFile = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "PBIAS");
@@ -791,6 +850,7 @@ void JKMNet::ensembleRunMlpVector(){
         Metrics::saveMetricRow(mseFile,   colNames, mseVals,   true);
         Metrics::saveMetricRow(rmseFile,  colNames, rmseVals,  true);
         Metrics::saveMetricRow(piFile,    colNames, piVals,    true);
+        Metrics::saveMetricRow(piFixedFile, colNames, piFixedVals, true);
         Metrics::saveMetricRow(nsFile,    colNames, nsVals,    true);
         Metrics::saveMetricRow(kgeFile,   colNames, kgeVals,   true);
         Metrics::saveMetricRow(pbiasFile, colNames, pbiasVals, true);
@@ -824,12 +884,13 @@ void JKMNet::ensembleRunMlpVector(){
 
         // Compute all metrics per output column (one row per run,
         // written into per-metric CSV files)
-        std::vector<double> mseValsV, rmseValsV, piValsV, nsValsV, kgeValsV, pbiasValsV, rsrValsV;
+        std::vector<double> mseValsV, rmseValsV, piValsV, piFixedValsV, nsValsV, kgeValsV, pbiasValsV, rsrValsV;
 
         for (int c = 0; c < Y_true_valid.cols(); ++c) {
             mseValsV.push_back(Metrics::mse(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
             rmseValsV.push_back(Metrics::rmse(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
             piValsV.push_back(Metrics::pi(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
+            piFixedValsV.push_back(Metrics::pi_fixed(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval(), Y_persist_valid));
             nsValsV.push_back(Metrics::ns(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
             kgeValsV.push_back(Metrics::kge(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
             pbiasValsV.push_back(Metrics::pbias(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
@@ -839,6 +900,7 @@ void JKMNet::ensembleRunMlpVector(){
         std::string mseFileV   = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "MSE");
         std::string rmseFileV  = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "RMSE");
         std::string piFileV    = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "PI");
+        std::string piFixedFileV = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "PI_fixed");
         std::string nsFileV    = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "NS");
         std::string kgeFileV   = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "KGE");
         std::string pbiasFileV = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "PBIAS");
@@ -847,6 +909,7 @@ void JKMNet::ensembleRunMlpVector(){
         Metrics::saveMetricRow(mseFileV,   colNames, mseValsV,   true);
         Metrics::saveMetricRow(rmseFileV,  colNames, rmseValsV,  true);
         Metrics::saveMetricRow(piFileV,    colNames, piValsV,    true);
+        Metrics::saveMetricRow(piFixedFileV, colNames, piFixedValsV, true);
         Metrics::saveMetricRow(nsFileV,    colNames, nsValsV,    true);
         Metrics::saveMetricRow(kgeFileV,   colNames, kgeValsV,   true);
         Metrics::saveMetricRow(pbiasFileV, colNames, pbiasValsV, true);
@@ -1054,6 +1117,10 @@ void JKMNet::ensembleLstmFirstTest(){
     data_.saveVector(pat_indices, cfg_.pattern_indices);
     std::cout << "-> Real calibration and validation data saved." << std::endl;
 
+    auto [Y_persist_calib, Y_persist_valid] = makePersistenceBaselineVectors(
+        data_, pat_indices, calIdxForUnshuffle, static_cast<int>(Y_train.rows()),
+        cfg_.lstm_past_time_steps, nullptr, true);
+
     // Configure one LSTM layer per ensemble run
     std::vector<LSTMLayer> lstm_vec(cfg_.ensemble_runs);
     #pragma omp parallel for num_threads(nthreads_)
@@ -1168,7 +1235,8 @@ void JKMNet::ensembleLstmFirstTest(){
                 YtCal = data_.unshuffleMatrix(YtCal, calIdxForUnshuffle);
                 YpredCal = data_.unshuffleMatrix(YpredCal, calIdxForUnshuffle);
 
-                Metrics::fillEpochMetricRow(resultMetrics, row, YtCal, YpredCal, YtVal, YpredVal);
+                Metrics::fillEpochMetricRow(resultMetrics, row, YtCal, YpredCal, YtVal, YpredVal,
+                                            Y_persist_calib, Y_persist_valid);
             }
         }
 
@@ -1196,12 +1264,13 @@ void JKMNet::ensembleLstmFirstTest(){
         Y_true_calib = data_.unshuffleMatrix(Y_true_calib, calIdxForUnshuffle);
 
         // One file for each metrics per each run
-        std::vector<double> mseVals, rmseVals, piVals, nsVals, kgeVals, pbiasVals, rsrVals;
+        std::vector<double> mseVals, rmseVals, piVals, piFixedVals, nsVals, kgeVals, pbiasVals, rsrVals;
 
         for (int c = 0; c < Y_true_calib.cols(); ++c) {
             mseVals.push_back(Metrics::mse(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
             rmseVals.push_back(Metrics::rmse(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
             piVals.push_back(Metrics::pi(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
+            piFixedVals.push_back(Metrics::pi_fixed(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval(), Y_persist_calib));
             nsVals.push_back(Metrics::ns(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
             kgeVals.push_back(Metrics::kge(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
             pbiasVals.push_back(Metrics::pbias(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
@@ -1211,6 +1280,7 @@ void JKMNet::ensembleLstmFirstTest(){
         std::string mseFile   = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "MSE");
         std::string rmseFile  = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "RMSE");
         std::string piFile    = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "PI");
+        std::string piFixedFile = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "PI_fixed");
         std::string nsFile    = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "NS");
         std::string kgeFile   = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "KGE");
         std::string pbiasFile = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "PBIAS");
@@ -1219,6 +1289,7 @@ void JKMNet::ensembleLstmFirstTest(){
         Metrics::saveMetricRow(mseFile,   colNames, mseVals,   true);
         Metrics::saveMetricRow(rmseFile,  colNames, rmseVals,  true);
         Metrics::saveMetricRow(piFile,    colNames, piVals,    true);
+        Metrics::saveMetricRow(piFixedFile, colNames, piFixedVals, true);
         Metrics::saveMetricRow(nsFile,    colNames, nsVals,    true);
         Metrics::saveMetricRow(kgeFile,   colNames, kgeVals,   true);
         Metrics::saveMetricRow(pbiasFile, colNames, pbiasVals, true);
@@ -1245,12 +1316,13 @@ void JKMNet::ensembleLstmFirstTest(){
         } catch (...) {}
 
         // One file for each metrics per each run
-        std::vector<double> mseValsV, rmseValsV, piValsV, nsValsV, kgeValsV, pbiasValsV, rsrValsV;
+        std::vector<double> mseValsV, rmseValsV, piValsV, piFixedValsV, nsValsV, kgeValsV, pbiasValsV, rsrValsV;
 
         for (int c = 0; c < Y_true_valid.cols(); ++c) {
             mseValsV.push_back(Metrics::mse(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
             rmseValsV.push_back(Metrics::rmse(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
             piValsV.push_back(Metrics::pi(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
+            piFixedValsV.push_back(Metrics::pi_fixed(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval(), Y_persist_valid));
             nsValsV.push_back(Metrics::ns(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
             kgeValsV.push_back(Metrics::kge(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
             pbiasValsV.push_back(Metrics::pbias(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
@@ -1260,6 +1332,7 @@ void JKMNet::ensembleLstmFirstTest(){
         std::string mseFileV   = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "MSE");
         std::string rmseFileV  = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "RMSE");
         std::string piFileV    = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "PI");
+        std::string piFixedFileV = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "PI_fixed");
         std::string nsFileV    = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "NS");
         std::string kgeFileV   = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "KGE");
         std::string pbiasFileV = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "PBIAS");
@@ -1268,6 +1341,7 @@ void JKMNet::ensembleLstmFirstTest(){
         Metrics::saveMetricRow(mseFileV,   colNames, mseValsV,   true);
         Metrics::saveMetricRow(rmseFileV,  colNames, rmseValsV,  true);
         Metrics::saveMetricRow(piFileV,    colNames, piValsV,    true);
+        Metrics::saveMetricRow(piFixedFileV, colNames, piFixedValsV, true);
         Metrics::saveMetricRow(nsFileV,    colNames, nsValsV,    true);
         Metrics::saveMetricRow(kgeFileV,   colNames, kgeValsV,   true);
         Metrics::saveMetricRow(pbiasFileV, colNames, pbiasValsV, true);
@@ -1385,6 +1459,10 @@ void JKMNet::ensembleLstmPastFutureTest(){
     data_.saveMatrixCsv(cfg_.real_valid, Y_true_valid_save, colNames);
     data_.saveVector(pat_indices, cfg_.pattern_indices);
     std::cout << "-> Real calibration and validation data saved." << std::endl;
+
+    auto [Y_persist_calib, Y_persist_valid] = makePersistenceBaselineVectors(
+        data_, pat_indices, calIdxForUnshuffle, static_cast<int>(Y_train.rows()),
+        cfg_.lstm_past_time_steps, nullptr, true);
 
     // Configure the three LSTMLayers per run, plus per-run scratch buffers:
     // between_lstm  — stacked past|future encodings fed to the "together" LSTM,
@@ -1559,7 +1637,8 @@ void JKMNet::ensembleLstmPastFutureTest(){
                 YtCal = data_.unshuffleMatrix(YtCal, calIdxForUnshuffle);
                 YpredCal = data_.unshuffleMatrix(YpredCal, calIdxForUnshuffle);
 
-                Metrics::fillEpochMetricRow(resultMetrics, row, YtCal, YpredCal, YtVal, YpredVal);
+                Metrics::fillEpochMetricRow(resultMetrics, row, YtCal, YpredCal, YtVal, YpredVal,
+                                            Y_persist_calib, Y_persist_valid);
             }
         }
 
@@ -1588,12 +1667,13 @@ void JKMNet::ensembleLstmPastFutureTest(){
         Y_true_calib = data_.unshuffleMatrix(Y_true_calib, calIdxForUnshuffle);
 
         // One file for each metrics per each run
-        std::vector<double> mseVals, rmseVals, piVals, nsVals, kgeVals, pbiasVals, rsrVals;
+        std::vector<double> mseVals, rmseVals, piVals, piFixedVals, nsVals, kgeVals, pbiasVals, rsrVals;
 
         for (int c = 0; c < Y_true_calib.cols(); ++c) {
             mseVals.push_back(Metrics::mse(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
             rmseVals.push_back(Metrics::rmse(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
             piVals.push_back(Metrics::pi(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
+            piFixedVals.push_back(Metrics::pi_fixed(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval(), Y_persist_calib));
             nsVals.push_back(Metrics::ns(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
             kgeVals.push_back(Metrics::kge(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
             pbiasVals.push_back(Metrics::pbias(Y_true_calib.col(c).eval(), Y_pred_calib.col(c).eval()));
@@ -1603,6 +1683,7 @@ void JKMNet::ensembleLstmPastFutureTest(){
         std::string mseFile   = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "MSE");
         std::string rmseFile  = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "RMSE");
         std::string piFile    = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "PI");
+        std::string piFixedFile = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "PI_fixed");
         std::string nsFile    = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "NS");
         std::string kgeFile   = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "KGE");
         std::string pbiasFile = Metrics::makeMetricFilename(cfg_.metrics_cal, runIndex, "PBIAS");
@@ -1611,6 +1692,7 @@ void JKMNet::ensembleLstmPastFutureTest(){
         Metrics::saveMetricRow(mseFile,   colNames, mseVals,   true);
         Metrics::saveMetricRow(rmseFile,  colNames, rmseVals,  true);
         Metrics::saveMetricRow(piFile,    colNames, piVals,    true);
+        Metrics::saveMetricRow(piFixedFile, colNames, piFixedVals, true);
         Metrics::saveMetricRow(nsFile,    colNames, nsVals,    true);
         Metrics::saveMetricRow(kgeFile,   colNames, kgeVals,   true);
         Metrics::saveMetricRow(pbiasFile, colNames, pbiasVals, true);
@@ -1637,12 +1719,13 @@ void JKMNet::ensembleLstmPastFutureTest(){
         } catch (...) {}
 
         // One file for each metrics per each run
-        std::vector<double> mseValsV, rmseValsV, piValsV, nsValsV, kgeValsV, pbiasValsV, rsrValsV;
+        std::vector<double> mseValsV, rmseValsV, piValsV, piFixedValsV, nsValsV, kgeValsV, pbiasValsV, rsrValsV;
 
         for (int c = 0; c < Y_true_valid.cols(); ++c) {
             mseValsV.push_back(Metrics::mse(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
             rmseValsV.push_back(Metrics::rmse(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
             piValsV.push_back(Metrics::pi(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
+            piFixedValsV.push_back(Metrics::pi_fixed(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval(), Y_persist_valid));
             nsValsV.push_back(Metrics::ns(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
             kgeValsV.push_back(Metrics::kge(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
             pbiasValsV.push_back(Metrics::pbias(Y_true_valid.col(c).eval(), Y_pred_valid.col(c).eval()));
@@ -1652,6 +1735,7 @@ void JKMNet::ensembleLstmPastFutureTest(){
         std::string mseFileV   = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "MSE");
         std::string rmseFileV  = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "RMSE");
         std::string piFileV    = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "PI");
+        std::string piFixedFileV = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "PI_fixed");
         std::string nsFileV    = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "NS");
         std::string kgeFileV   = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "KGE");
         std::string pbiasFileV = Metrics::makeMetricFilename(cfg_.metrics_val, runIndex, "PBIAS");
@@ -1660,6 +1744,7 @@ void JKMNet::ensembleLstmPastFutureTest(){
         Metrics::saveMetricRow(mseFileV,   colNames, mseValsV,   true);
         Metrics::saveMetricRow(rmseFileV,  colNames, rmseValsV,  true);
         Metrics::saveMetricRow(piFileV,    colNames, piValsV,    true);
+        Metrics::saveMetricRow(piFixedFileV, colNames, piFixedValsV, true);
         Metrics::saveMetricRow(nsFileV,    colNames, nsValsV,    true);
         Metrics::saveMetricRow(kgeFileV,   colNames, kgeValsV,   true);
         Metrics::saveMetricRow(pbiasFileV, colNames, pbiasValsV, true);

@@ -2071,7 +2071,7 @@ void MLP::onlineMomentumBP(int maxIterations, double maxError, double learningRa
 /// @param Xval   Validation inputs.
 /// @param Yval   Validation targets.
 /// @param metricsAfterXEpochs Interval (in epochs) between metric evaluations.
-/// @return Vector of 14 matrices (7 train + 7 validation metrics); each matrix
+/// @return Vector of 16 matrices (8 train + 8 validation metrics); each matrix
 ///         has one row per evaluation and one column per output variable.
 /// @throw std::logic_error / std::invalid_argument / std::runtime_error Same
 ///        checks as onlineAdam, plus metricsAfterXEpochs must be in
@@ -2175,7 +2175,9 @@ std::vector<Eigen::MatrixXd> MLP::onlineAdamEpochVal(
             Eigen::MatrixXd YpredVal = outputMat;
             if (epochCtx != nullptr && epochCtx->prepValPreds) YpredVal = epochCtx->prepValPreds(YpredVal);
 
-            Metrics::fillEpochMetricRow(resultMetrics, row, *YcalTrue, YpredCal, *YvalTrue, YpredVal);
+            Metrics::fillEpochMetricRow(resultMetrics, row, *YcalTrue, YpredCal, *YvalTrue, YpredVal,
+                                            epochCtx != nullptr ? epochCtx->YpersistCalOrig : Eigen::VectorXd{},
+                                            epochCtx != nullptr ? epochCtx->YpersistValOrig : Eigen::VectorXd{});
         }
         if(Error <= maxError){
             auto stop = high_resolution_clock::now();
@@ -2205,8 +2207,8 @@ std::vector<Eigen::MatrixXd> MLP::onlineAdamEpochVal(
 /// Implements onlineBpEpochVal — online (per-pattern) SGD training with
 /// periodic train/validation metric evaluation. Each epoch delegates the weight
 /// updates to onlineBP (one iteration per epoch) and stops early when it reports
-/// convergence. Metric matrices follow the same 14-entry layout as
-/// onlineAdamEpochVal (7 train + 7 validation metrics).
+/// convergence. Metric matrices follow the same 16-entry layout as
+/// onlineAdamEpochVal (8 train + 8 validation metrics).
 /// @return Vector of 14 metric matrices.
 /// @throw std::logic_error / std::invalid_argument / std::runtime_error Same
 ///        checks as onlineAdamEpochVal.
@@ -2276,7 +2278,9 @@ std::vector<Eigen::MatrixXd> MLP::onlineBpEpochVal(
             Eigen::MatrixXd YpredVal = outputMat;
             if (epochCtx != nullptr && epochCtx->prepValPreds) YpredVal = epochCtx->prepValPreds(YpredVal);
 
-            Metrics::fillEpochMetricRow(resultMetrics, row, *YcalTrue, YpredCal, *YvalTrue, YpredVal);
+            Metrics::fillEpochMetricRow(resultMetrics, row, *YcalTrue, YpredCal, *YvalTrue, YpredVal,
+                                            epochCtx != nullptr ? epochCtx->YpersistCalOrig : Eigen::VectorXd{},
+                                            epochCtx != nullptr ? epochCtx->YpersistValOrig : Eigen::VectorXd{});
         }
         if(result.converged != false){
             result.iterations = epoch;
@@ -2301,7 +2305,7 @@ std::vector<Eigen::MatrixXd> MLP::onlineBpEpochVal(
 /// bias-correction step advancing once per batch (counted inside the layers).
 /// Early stopping below
 /// maxError and `result` bookkeeping follow onlineAdam; metric matrices follow
-/// the same 14-entry layout as onlineAdamEpochVal.
+/// the same 16-entry layout as onlineAdamEpochVal.
 /// @param batchSize Number of patterns per mini-batch (last batch may be smaller).
 /// @return Vector of 14 metric matrices.
 /// @throw std::logic_error / std::invalid_argument / std::runtime_error Same
@@ -2413,7 +2417,9 @@ std::vector<Eigen::MatrixXd> MLP::batchAdamEpochVal(
             Eigen::MatrixXd YpredVal = outputMat;
             if (epochCtx != nullptr && epochCtx->prepValPreds) YpredVal = epochCtx->prepValPreds(YpredVal);
 
-            Metrics::fillEpochMetricRow(resultMetrics, row, *YcalTrue, YpredCal, *YvalTrue, YpredVal);
+            Metrics::fillEpochMetricRow(resultMetrics, row, *YcalTrue, YpredCal, *YvalTrue, YpredVal,
+                                            epochCtx != nullptr ? epochCtx->YpersistCalOrig : Eigen::VectorXd{},
+                                            epochCtx != nullptr ? epochCtx->YpersistValOrig : Eigen::VectorXd{});
         }
         if(Error <= maxError){
             auto stop = high_resolution_clock::now();
@@ -2444,8 +2450,8 @@ std::vector<Eigen::MatrixXd> MLP::batchAdamEpochVal(
 /// Implements batchBpEpochVal — mini-batch SGD training with periodic
 /// train/validation metric evaluation. Each epoch delegates the weight updates
 /// to batchBP (one iteration per epoch) and stops early when it reports
-/// convergence. Metric matrices follow the same 14-entry layout as
-/// onlineAdamEpochVal (7 train + 7 validation metrics).
+/// convergence. Metric matrices follow the same 16-entry layout as
+/// onlineAdamEpochVal (8 train + 8 validation metrics).
 /// @param batchSize Number of patterns per mini-batch (last batch may be smaller).
 /// @return Vector of 14 metric matrices.
 /// @throw std::logic_error / std::invalid_argument / std::runtime_error Same
@@ -2517,7 +2523,9 @@ std::vector<Eigen::MatrixXd> MLP::batchBpEpochVal(
             Eigen::MatrixXd YpredVal = outputMat;
             if (epochCtx != nullptr && epochCtx->prepValPreds) YpredVal = epochCtx->prepValPreds(YpredVal);
 
-            Metrics::fillEpochMetricRow(resultMetrics, row, *YcalTrue, YpredCal, *YvalTrue, YpredVal);
+            Metrics::fillEpochMetricRow(resultMetrics, row, *YcalTrue, YpredCal, *YvalTrue, YpredVal,
+                                            epochCtx != nullptr ? epochCtx->YpersistCalOrig : Eigen::VectorXd{},
+                                            epochCtx != nullptr ? epochCtx->YpersistValOrig : Eigen::VectorXd{});
         }
         if(result.converged != false){
             result.iterations = epoch;
@@ -2538,8 +2546,8 @@ std::vector<Eigen::MatrixXd> MLP::batchBpEpochVal(
 /// Implements onlinePenalizeBpEpochVal — online SGD with L2 weight penalization
 /// plus periodic train/validation metric evaluation. Each epoch delegates the
 /// weight updates to onlinePenalizeBP (one iteration per epoch) and stops early
-/// when it reports convergence. Metric matrices follow the same 14-entry layout
-/// as onlineAdamEpochVal (7 train + 7 validation metrics).
+/// when it reports convergence. Metric matrices follow the same 16-entry layout
+/// as onlineAdamEpochVal (8 train + 8 validation metrics).
 /// @param lambda Regularization strength, must be in (0, 1].
 /// @return Vector of 14 metric matrices.
 /// @throw std::logic_error / std::invalid_argument / std::runtime_error Same
@@ -2613,7 +2621,9 @@ std::vector<Eigen::MatrixXd> MLP::onlinePenalizeBpEpochVal(
             Eigen::MatrixXd YpredVal = outputMat;
             if (epochCtx != nullptr && epochCtx->prepValPreds) YpredVal = epochCtx->prepValPreds(YpredVal);
 
-            Metrics::fillEpochMetricRow(resultMetrics, row, *YcalTrue, YpredCal, *YvalTrue, YpredVal);
+            Metrics::fillEpochMetricRow(resultMetrics, row, *YcalTrue, YpredCal, *YvalTrue, YpredVal,
+                                            epochCtx != nullptr ? epochCtx->YpersistCalOrig : Eigen::VectorXd{},
+                                            epochCtx != nullptr ? epochCtx->YpersistValOrig : Eigen::VectorXd{});
         }
         if(result.converged != false){
             result.iterations = epoch;
@@ -2634,8 +2644,8 @@ std::vector<Eigen::MatrixXd> MLP::onlinePenalizeBpEpochVal(
 /// Implements onlineMomentumBpEpochVal — online SGD with momentum plus periodic
 /// train/validation metric evaluation. Each epoch delegates the weight updates
 /// to onlineMomentumBP (one iteration per epoch) and stops early when it reports
-/// convergence. Metric matrices follow the same 14-entry layout as
-/// onlineAdamEpochVal (7 train + 7 validation metrics).
+/// convergence. Metric matrices follow the same 16-entry layout as
+/// onlineAdamEpochVal (8 train + 8 validation metrics).
 /// @param moment Momentum coefficient, must be in (0, 1].
 /// @return Vector of 14 metric matrices.
 /// @throw std::logic_error / std::invalid_argument / std::runtime_error Same
@@ -2709,7 +2719,9 @@ std::vector<Eigen::MatrixXd> MLP::onlineMomentumBpEpochVal(
             Eigen::MatrixXd YpredVal = outputMat;
             if (epochCtx != nullptr && epochCtx->prepValPreds) YpredVal = epochCtx->prepValPreds(YpredVal);
 
-            Metrics::fillEpochMetricRow(resultMetrics, row, *YcalTrue, YpredCal, *YvalTrue, YpredVal);
+            Metrics::fillEpochMetricRow(resultMetrics, row, *YcalTrue, YpredCal, *YvalTrue, YpredVal,
+                                            epochCtx != nullptr ? epochCtx->YpersistCalOrig : Eigen::VectorXd{},
+                                            epochCtx != nullptr ? epochCtx->YpersistValOrig : Eigen::VectorXd{});
         }
         if(result.converged != false){
             result.iterations = epoch;

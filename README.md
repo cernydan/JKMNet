@@ -142,6 +142,17 @@ inputs** (minimum `1e-8`), is shared by the ensemble, and is saved with the mode
 weights. For LSTM models it applies to the readout MLP, not to the LSTM cells;
 past and future calibration windows are used to determine it.
 
+### Persistence Index variants
+
+Two persistence metrics are written for each output horizon. `PI` retains the
+original rolling baseline, which uses the preceding observed series value for
+every prediction. `PI_fixed` instead takes the last target observed before each
+pattern's forecast origin and holds it constant across the complete forecast
+horizon. It therefore evaluates a true fixed-origin multi-step prediction without
+using future observations as baseline inputs. Both are available in final metric
+files and `*_epochs` files; calibration baselines follow the same chronological
+unshuffling as calibration predictions.
+
 ---
 
 ## 🧠 Example Workflow
